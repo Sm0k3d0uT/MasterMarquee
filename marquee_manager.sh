@@ -46,7 +46,8 @@ read -p "Choose an action [1-5]: " ACTION
 
 fetch_component() {
     local REL_PATH="$1" DEST_PATH="$2"
-    local SCRIPT_DIR=$(dirname "$(readlink -f "$0" 2>/dev/null)")
+    local SCRIPT_DIR
+    SCRIPT_DIR=$(dirname "$(readlink -f "$0" 2>/dev/null)")
     if [ -f "${SCRIPT_DIR}/${REL_PATH}" ]; then
         cp -f "${SCRIPT_DIR}/${REL_PATH}" "$DEST_PATH"
     else
@@ -124,7 +125,7 @@ EOF
 
     pkill -f "host_server.py" 2>/dev/null
     python3 "${BASE_DIR}/host_server.py" >/dev/null 2>&1 &
-    [ "$BIND_SCOPE" = "network" ] && [ -d "$ROMS_DIR" ] && cd "$ROMS_DIR" && find . -type f \( -iname "*-marquee.mp4" -o -iname "*-marquee.png" -o -iname "*-wheel.png" \) | tar -czf "${BASE_DIR}/marquees.tar.gz" -T - 2>/dev/null
+    [ "$BIND_SCOPE" = "network" ] && [ -d "$ROMS_DIR" ] && (cd "$ROMS_DIR" && find . -type f \( -iname "*-marquee.mp4" -o -iname "*-marquee.png" -o -iname "*-wheel.png" \) | tar -czf "${BASE_DIR}/marquees.tar.gz" -T - 2>/dev/null)
 }
 
 install_es_hooks() {
@@ -202,32 +203,34 @@ setup_client() {
     case "$PROTO_CHOICE" in 2) MARQUEE_MODE="pixelcade_rx" ;; 3) MARQUEE_MODE="hybrid" ;; *) MARQUEE_MODE="native" ;; esac
     if [ "$CLIENT_MODE" = "local" ]; then
         HOST_IP="127.0.0.1"; AUTO_DISCOVER="false"; PIXELCADE_HW_IP="$EXISTING_PC_IP"
+        LOCAL_ROMS=""; LOCAL_THEMES=""
         [ "$FRONTEND" = "batocera" ] && LOCAL_ROMS="/userdata/roms" && LOCAL_THEMES="/userdata/themes"
         [ "$FRONTEND" = "recalbox" ] && LOCAL_ROMS="/recalbox/share/roms" && LOCAL_THEMES="/recalbox/share/themes"
         [ "$FRONTEND" = "emuelec" ] && LOCAL_ROMS="/storage/roms" && LOCAL_THEMES="/storage/.config/emulationstation/themes"
         [ "$FRONTEND" = "retropie" ] && LOCAL_ROMS="/home/pi/RetroPie/roms" && LOCAL_THEMES="/etc/emulationstation/themes"
-        [ ! -d "$LOCAL_ROMS" ] && read -p "Local ROMs path: " LOCAL_ROMS && read -p "Local Themes path: " LOCAL_THEMES
+        [ -z "$LOCAL_ROMS" ] || [ ! -d "$LOCAL_ROMS" ] && read -p "Local ROMs path: " LOCAL_ROMS
+        [ -z "$LOCAL_THEMES" ] || [ ! -d "$LOCAL_THEMES" ] && read -p "Local Themes path: " LOCAL_THEMES
         DEFAULT_THEME=$(detect_theme_logo_path "$LOCAL_THEMES")
         CONNECTED_PORTS=()
         for drm in /sys/class/drm/card*-*; do
             [ -d "$drm" ] && [ "$(cat "$drm/status" 2>/dev/null)" = "connected" ] && CONNECTED_PORTS+=("$(basename "$drm" | sed -E 's/^card[0-9]+-//')")
         done
-        FIRST_PORT="${CONNECTED_PORTS[@]:0:1}"; SECOND_PORT="${CONNECTED_PORTS[@]:1:1}"
-        SUGGESTED_PORT="${SECOND_PORT:-${FIRST_PORT:-auto}}"
-        [ -e "/dev/fb1" ] && DEFAULT_BACKEND="1" || DEFAULT_BACKEND="2"
-        echo "1) Headless Framebuffer/DRM (/dev/fb1)  2) X11/Wayland Window Mode"
+        FIRST_PORT="${CONNECTED_PORTS[@]:0:1}"
+        SUGGESTED_PORT="${FIRST_PORT:-auto}"
+        if [ -e "/dev/fb1" ]; then DEFAULT_BACKEND="1"; elif [ -e "/dev/fb0" ]; then DEFAULT_BACKEND="1"; else DEFAULT_BACKEND="2"; fi
+        echo "1) Framebuffer / DRM (/dev/fb*)  2) X11 / Wayland Window Mode"
         read -p "Rendering backend [1-2, Suggested: ${DEFAULT_BACKEND}]: " BACKEND_CHOICE
         BACKEND_CHOICE=${BACKEND_CHOICE:-"$DEFAULT_BACKEND"}
         if [ "$BACKEND_CHOICE" = "2" ]; then
-            RENDER_BACKEND="window"; FB_DEV="/dev/fb0"; DRM_CONN="$SUGGESTED_PORT"; SUGGESTED_GEOM="1920x440+1920+0"
+            RENDER_BACKEND="window"; FB_DEV="/dev/fb0"; DRM_CONN="$SUGGESTED_PORT"; SUGGESTED_GEOM=""
             if command -v xrandr >/dev/null 2>&1; then
-                PARSED=$(DISPLAY=:0.0 xrandr --query 2>/dev/null | grep " connected" | sed -n '2p' | grep -oE '[0-9]+x[0-9]+\+[0-9]+\+[0-9]+')
+                PARSED=$(DISPLAY=:0.0 xrandr --query 2>/dev/null | grep " connected" | tail -n 1 | grep -oE '[0-9]+x[0-9]+\+[0-9]+\+[0-9]+')
                 [ -n "$PARSED" ] && SUGGESTED_GEOM="$PARSED"
             fi
-            read -p "Window Geometry WxH+X+Y [Detected: ${SUGGESTED_GEOM}]: " WIN_GEOM; WIN_GEOM=${WIN_GEOM:-"$SUGGESTED_GEOM"}
+            read -p "Window Geometry WxH+X+Y [Detected: ${SUGGESTED_GEOM:-auto}]: " WIN_GEOM; WIN_GEOM=${WIN_GEOM:-"$SUGGESTED_GEOM"}
         else
             RENDER_BACKEND="drm"; WIN_GEOM=""
-            [ -e "/dev/fb1" ] && SUGGESTED_FB="/dev/fb1" || SUGGESTED_FB="/dev/fb0"
+            if [ -e "/dev/fb1" ]; then SUGGESTED_FB="/dev/fb1"; else SUGGESTED_FB="/dev/fb0"; fi
             read -p "Framebuffer [Suggested: ${SUGGESTED_FB}]: " FB_DEV; FB_DEV=${FB_DEV:-"$SUGGESTED_FB"}
             read -p "DRM Connector [Suggested: ${SUGGESTED_PORT}]: " DRM_CONN; DRM_CONN=${DRM_CONN:-"$SUGGESTED_PORT"}
         fi
@@ -245,15 +248,16 @@ setup_client() {
                 [ -z "$HOST_IP" ] && HOST_IP="auto" && AUTO_DISCOVER="true" || AUTO_DISCOVER="false"
             fi
         fi
-        [ "$HOST_IP" != "auto" ] && [ "$HOST_IP" != "pixelcade" ] && REMOTE_THEME=$(curl -s -f --connect-timeout 3 "${HOST_IP}:8123/state/theme_path.txt" | tr -d '\r\n')
+        REMOTE_THEME=""
+        [ "$HOST_IP" != "auto" ] && [ "$HOST_IP" != "pixelcade" ] && REMOTE_THEME=$(curl -s -f --connect-timeout 3 "http://${HOST_IP}:8123/state/theme_path.txt" | tr -d '\r\n')
         DEFAULT_THEME=${REMOTE_THEME:-"es-theme-carbon/art/logos"}
         read -p "Optional Official Pixelcade Hardware IP: " PIXELCADE_HW_IP
     fi
     echo "1) Auto-Fit  2) Auto-Stretch"
     read -p "Scaling mode [1-2, Default: 1]: " SCALE_CHOICE
     [ "$SCALE_CHOICE" = "2" ] && SCALE_MODE="stretch" || SCALE_MODE="fit"
-    read -p "Physical LCD Width (blank for auto, e.g. 1920): " PHYS_W
-    read -p "Physical LCD Height (blank for auto, e.g. 440): " PHYS_H
+    read -p "Physical LCD Width override (blank for auto): " PHYS_W
+    read -p "Physical LCD Height override (blank for auto): " PHYS_H
     read -p "Theme logo path [Detected: ${DEFAULT_THEME}]: " INPUT_THEME; THEME_PATH=${INPUT_THEME:-"$DEFAULT_THEME"}
     read -p "Enable .mp4 video marquees? [Y/n]: " VC; [[ "$VC" =~ ^[Nn]$ ]] && ENABLE_VIDEO="false" || ENABLE_VIDEO="true"
     read -p "Show controller overlays? [Y/n]: " CC; [[ "$CC" =~ ^[Nn]$ ]] && ENABLE_CONTROLS="false" || ENABLE_CONTROLS="true"
@@ -304,7 +308,7 @@ OVERLAY_EFFECT="none"
 EOF
     chmod 600 "${BASE_DIR}/marquee.conf"
     if [ "$CLIENT_MODE" = "network" ] && [ "$HOST_IP" != "auto" ] && [ "$HOST_IP" != "pixelcade" ]; then
-        curl -s -f --connect-timeout 5 "${HOST_IP}:8123/state/marquees.tar.gz" -o /tmp/marquees.tar.gz && tar -xzf /tmp/marquees.tar.gz -C "${MEDIA_DIR}/" && rm -f /tmp/marquees.tar.gz
+        curl -s -f --connect-timeout 5 "http://${HOST_IP}:8123/state/marquees.tar.gz" -o /tmp/marquees.tar.gz && tar -xzf /tmp/marquees.tar.gz -C "${MEDIA_DIR}/" && rm -f /tmp/marquees.tar.gz
     fi
     if [ "$FRONTEND" = "batocera" ] || [ "$FRONTEND" = "recalbox" ] || [ "$FRONTEND" = "emuelec" ]; then
         [ "$FRONTEND" = "batocera" ] && SYS_ROOT="/userdata/system"

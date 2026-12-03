@@ -3,12 +3,14 @@ SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 CONF_FILE="${SCRIPT_DIR}/marquee.conf"
 EFFECTS_JSON="${SCRIPT_DIR}/effects.json"
 source "$CONF_FILE"
+BASE_DIR="${BASE_DIR:-$SCRIPT_DIR}"
+MEDIA_DIR="${MEDIA_DIR:-${BASE_DIR}/marquees}"
 LAST_STATE=""
 LAST_ACTIVITY=$(date +%s)
 LAST_ATTRACT=0
 IS_SLEEPING="false"
 
-# Silence tty3 for clean flicker-free framebuffer transitions
+# Silence console tty3 for clean framebuffer transitions when not in window mode
 if [ "$RENDER_BACKEND" != "window" ]; then
   TERM=linux setterm -cursor off -blank 0 -foreground black -background black >/dev/tty3 2>/dev/null
   clear >/dev/tty3 2>/dev/null
@@ -16,23 +18,27 @@ fi
 
 detect_screen_res() {
   if [ "$RENDER_BACKEND" = "window" ] && [ -n "$WIN_GEOM" ]; then
-    local WH=$(echo "$WIN_GEOM" | cut -d'+' -f1)
+    local WH
+    WH=$(echo "$WIN_GEOM" | cut -d'+' -f1)
     SCREEN_W=$(echo "$WH" | cut -d'x' -f1)
     SCREEN_H=$(echo "$WH" | cut -d'x' -f2)
   else
-    local FB_NODE=$(basename "$FB_DEV")
+    local FB_NODE
+    FB_NODE=$(basename "$FB_DEV")
     if [ -f "/sys/class/graphics/${FB_NODE}/virtual_size" ]; then
-      local SIZE=$(cat "/sys/class/graphics/${FB_NODE}/virtual_size")
+      local SIZE
+      SIZE=$(cat "/sys/class/graphics/${FB_NODE}/virtual_size")
       SCREEN_W=$(echo "$SIZE" | cut -d',' -f1)
       SCREEN_H=$(echo "$SIZE" | cut -d',' -f2)
     elif command -v fbset >/dev/null 2>&1; then
-      local GEOM=$(fbset -fb "$FB_DEV" 2>/dev/null | grep "geometry")
+      local GEOM
+      GEOM=$(fbset -fb "$FB_DEV" 2>/dev/null | grep "geometry")
       SCREEN_W=$(echo "$GEOM" | awk '{print $2}')
       SCREEN_H=$(echo "$GEOM" | awk '{print $3}')
     fi
   fi
-  SCREEN_W=${SCREEN_W:-1920}
-  SCREEN_H=${SCREEN_H:-1080}
+  SCREEN_W=${SCREEN_W:-1280}
+  SCREEN_H=${SCREEN_H:-720}
 }
 
 detect_screen_res
@@ -85,12 +91,12 @@ resolve_effect() {
   local rom_n="$2"
   local fx_dir="${MEDIA_DIR}/custom/effects"
 
-  # 0. Check active temporary reactive burst (/trigger_fx)
   if [ -f /dev/shm/marquee_burst_fx.txt ]; then
-    local BURST_RAW=$(cat /dev/shm/marquee_burst_fx.txt 2>/dev/null)
-    local BURST_FX=$(echo "$BURST_RAW" | cut -d'|' -f1)
-    local BURST_EXP=$(echo "$BURST_RAW" | cut -d'|' -f2)
-    local IS_ACTIVE=$(python3 -c "import time, sys; print('1' if time.time() < float(sys.argv[1]) else '0')" "$BURST_EXP" 2>/dev/null)
+    local BURST_RAW BURST_FX BURST_EXP IS_ACTIVE
+    BURST_RAW=$(cat /dev/shm/marquee_burst_fx.txt 2>/dev/null)
+    BURST_FX=$(echo "$BURST_RAW" | cut -d'|' -f1)
+    BURST_EXP=$(echo "$BURST_RAW" | cut -d'|' -f2)
+    IS_ACTIVE=$(python3 -c "import time, sys; print('1' if time.time() < float(sys.argv[1]) else '0')" "$BURST_EXP" 2>/dev/null)
     if [ "$IS_ACTIVE" = "1" ] && [ -n "$BURST_FX" ]; then
       if [ -f "${fx_dir}/${BURST_FX}" ]; then
         echo "file:${fx_dir}/${BURST_FX}"
@@ -103,21 +109,18 @@ resolve_effect() {
     fi
   fi
 
-  # 1. Check dedicated per-game custom file (e.g. effects/mame/mk.webm or .png)
   if [ -n "$sys_n" ] && [ -n "$rom_n" ]; then
     for ext in webm mp4 png; do
       [ -f "${fx_dir}/${sys_n}/${rom_n}.${ext}" ] && echo "file:${fx_dir}/${sys_n}/${rom_n}.${ext}" && return 0
     done
   fi
 
-  # 2. Check dedicated per-emulator custom file (e.g. effects/neogeo.png)
   if [ -n "$sys_n" ]; then
     for ext in webm mp4 png; do
       [ -f "${fx_dir}/${sys_n}.${ext}" ] && echo "file:${fx_dir}/${sys_n}.${ext}" && return 0
     done
   fi
 
-  # 3. Check effects.json hierarchy (game -> system -> global)
   local matched=""
   if [ -f "$EFFECTS_JSON" ]; then
     matched=$(python3 -c '
@@ -152,8 +155,9 @@ render_media() {
 
   printf '%s (%sx%s)\n' "${label:-$(basename "$file")}" "$TARGET_W" "$TARGET_H" > /dev/shm/marquee_now.txt
 
-  local OLD_FBI=$(pgrep -f "fbi.*$FB_DEV")
-  local OLD_MPV=$(pgrep -f "mpv.*marquee_player")
+  local OLD_FBI OLD_MPV
+  OLD_FBI=$(pgrep -f "fbi.*$FB_DEV")
+  OLD_MPV=$(pgrep -f "mpv.*marquee_player")
   local RENDER_FILE="$file"
   local PREVIEW_PNG="/dev/shm/marquee_display.png"
   local FAST_BMP="/dev/shm/marquee_display.bmp"
@@ -260,12 +264,18 @@ render_media() {
       ;;
   esac
 
+  [ -n "$OLD_FBI" ] && kill $OLD_FBI 2>/dev/null
+  [ -n "$OLD_MPV" ] && kill $OLD_MPV 2>/dev/null
+  sleep 0.04
+
   if [ "$RENDER_BACKEND" = "window" ]; then
     local DISPLAY_TARGET="${DISPLAY:-:0.0}"
     local ASPECT_ARG=""
     [ "$SCALE_MODE" = "stretch" ] && ASPECT_ARG="--panscan=1.0 --video-aspect-override=${TARGET_W}:${TARGET_H}"
+    local GEOM_ARGS=()
+    [ -n "$WIN_GEOM" ] && GEOM_ARGS=(--geometry="$WIN_GEOM")
     DISPLAY="$DISPLAY_TARGET" mpv --title=marquee_player --no-border --ontop --no-osc --no-input-default-bindings \
-      --geometry="$WIN_GEOM" --image-display-duration=inf --loop-file=inf --no-audio $ASPECT_ARG "${MPV_OSD[@]}" "${MPV_FX_ARGS[@]}" "$PREVIEW_PNG" &>/dev/null &
+      "${GEOM_ARGS[@]}" --image-display-duration=inf --loop-file=inf --no-audio $ASPECT_ARG "${MPV_OSD[@]}" "${MPV_FX_ARGS[@]}" "$PREVIEW_PNG" &>/dev/null &
   elif [[ "$RENDER_FILE" =~ \.(mp4|MP4|mkv|MKV|webm|WEBM)$ ]] || [ "$IS_ANIMATED_FX" = "true" ]; then
     DRM_ARG=""
     [ "$DRM_CONN" != "auto" ] && [ -n "$DRM_CONN" ] && DRM_ARG="--drm-connector=${DRM_CONN}"
@@ -279,15 +289,12 @@ render_media() {
   else
     fbi -d "$FB_DEV" --noverbose -T 3 "$RENDER_FILE" </dev/tty3 >/dev/null 2>&1 &
   fi
-
-  sleep 0.08
-  [ -n "$OLD_FBI" ] && kill $OLD_FBI 2>/dev/null
-  [ -n "$OLD_MPV" ] && kill $OLD_MPV 2>/dev/null
 }
 
 check_night_sleep() {
   [ -z "$SLEEP_START" ] || [ -z "$SLEEP_END" ] && return 1
-  local NOW=$(date +%H:%M)
+  local NOW
+  NOW=$(date +%H:%M)
   if [[ "$SLEEP_START" < "$SLEEP_END" ]]; then
     [[ "$NOW" > "$SLEEP_START" && "$NOW" < "$SLEEP_END" ]] && return 0
   else
@@ -301,8 +308,9 @@ DEFAULT_MEDIA=$(find_media "${MEDIA_DIR}/custom/startup/default" "true")
 
 while true; do
   source "$CONF_FILE"
+  BASE_DIR="${BASE_DIR:-$SCRIPT_DIR}"
+  MEDIA_DIR="${MEDIA_DIR:-${BASE_DIR}/marquees}"
 
-  # Check if a temporary reactive burst (/trigger_fx) has expired
   if [ -f /dev/shm/marquee_burst_fx.txt ]; then
     B_EXP=$(cut -d'|' -f2 /dev/shm/marquee_burst_fx.txt 2>/dev/null)
     B_EXPIRED=$(python3 -c "import time, sys; print('1' if time.time() >= float(sys.argv[1]) else '0')" "${B_EXP:-0}" 2>/dev/null)
@@ -357,7 +365,7 @@ while true; do
         sed -i 's|^AUTO_DISCOVER=.*|AUTO_DISCOVER="false"|' "$CONF_FILE"
       fi
     fi
-    [ "$HOST_IP" != "auto" ] && RAW_LINE=$(curl -s -f --connect-timeout 1 "${HOST_IP}:8123/state/current_game.txt" | tr -d '\r\n')
+    [ "$HOST_IP" != "auto" ] && RAW_LINE=$(curl -s -f --connect-timeout 1 "http://${HOST_IP}:8123/state/current_game.txt" | tr -d '\r\n')
   else
     RAW_LINE=$(cat "${BASE_DIR}/current_game.txt" 2>/dev/null | tr -d '\r\n')
   fi
@@ -410,9 +418,9 @@ while true; do
           for EXT in png svg; do
             SYS_IMG="${LOCAL_DIR}/${ROM}.${EXT}"
             if [ -f "$SYS_IMG" ]; then
-              curl -s -f -z "$SYS_IMG" "${HOST_IP}:8123/themes/${THEME_PATH}/us/${URL_ROM}.${EXT}" -o "$SYS_IMG" || curl -s -f -z "$SYS_IMG" "${HOST_IP}:8123/themes/${THEME_PATH}/${URL_ROM}.${EXT}" -o "$SYS_IMG"
+              curl -s -f -z "$SYS_IMG" "http://${HOST_IP}:8123/themes/${THEME_PATH}/us/${URL_ROM}.${EXT}" -o "$SYS_IMG" || curl -s -f -z "$SYS_IMG" "http://${HOST_IP}:8123/themes/${THEME_PATH}/${URL_ROM}.${EXT}" -o "$SYS_IMG"
             else
-              curl -s -f "${HOST_IP}:8123/themes/${THEME_PATH}/us/${URL_ROM}.${EXT}" -o "$SYS_IMG" || curl -s -f "${HOST_IP}:8123/themes/${THEME_PATH}/${URL_ROM}.${EXT}" -o "$SYS_IMG" || rm -f "$SYS_IMG"
+              curl -s -f "http://${HOST_IP}:8123/themes/${THEME_PATH}/us/${URL_ROM}.${EXT}" -o "$SYS_IMG" || curl -s -f "http://${HOST_IP}:8123/themes/${THEME_PATH}/${URL_ROM}.${EXT}" -o "$SYS_IMG" || rm -f "$SYS_IMG"
             fi
             [ -f "$SYS_IMG" ] && MEDIA="$SYS_IMG" && break
           done
@@ -432,25 +440,25 @@ while true; do
           mkdir -p "$LOCAL_DIR"
           if [ "$ENABLE_VIDEO" = "true" ]; then
             if [ -f "${LOCAL_DIR}/${ROM}-marquee.mp4" ]; then
-              curl -s -f -z "${LOCAL_DIR}/${ROM}-marquee.mp4" "${HOST_IP}:8123/roms/${SYS}/images/${URL_ROM}-marquee.mp4" -o "${LOCAL_DIR}/${ROM}-marquee.mp4"
+              curl -s -f -z "${LOCAL_DIR}/${ROM}-marquee.mp4" "http://${HOST_IP}:8123/roms/${URL_SYS}/images/${URL_ROM}-marquee.mp4" -o "${LOCAL_DIR}/${ROM}-marquee.mp4"
             else
-              curl -s -f "${HOST_IP}:8123/roms/${SYS}/images/${URL_ROM}-marquee.mp4" -o "${LOCAL_DIR}/${ROM}-marquee.mp4" || rm -f "${LOCAL_DIR}/${ROM}-marquee.mp4"
+              curl -s -f "http://${HOST_IP}:8123/roms/${URL_SYS}/images/${URL_ROM}-marquee.mp4" -o "${LOCAL_DIR}/${ROM}-marquee.mp4" || rm -f "${LOCAL_DIR}/${ROM}-marquee.mp4"
             fi
             [ -f "${LOCAL_DIR}/${ROM}-marquee.mp4" ] && MEDIA="${LOCAL_DIR}/${ROM}-marquee.mp4"
           fi
           if [ -z "$MEDIA" ]; then
             if [ -f "${LOCAL_DIR}/${ROM}-marquee.png" ]; then
-              curl -s -f -z "${LOCAL_DIR}/${ROM}-marquee.png" "${HOST_IP}:8123/roms/${SYS}/images/${URL_ROM}-marquee.png" -o "${LOCAL_DIR}/${ROM}-marquee.png"
+              curl -s -f -z "${LOCAL_DIR}/${ROM}-marquee.png" "http://${HOST_IP}:8123/roms/${URL_SYS}/images/${URL_ROM}-marquee.png" -o "${LOCAL_DIR}/${ROM}-marquee.png"
             else
-              curl -s -f "${HOST_IP}:8123/roms/${SYS}/images/${URL_ROM}-marquee.png" -o "${LOCAL_DIR}/${ROM}-marquee.png" || rm -f "${LOCAL_DIR}/${ROM}-marquee.png"
+              curl -s -f "http://${HOST_IP}:8123/roms/${URL_SYS}/images/${URL_ROM}-marquee.png" -o "${LOCAL_DIR}/${ROM}-marquee.png" || rm -f "${LOCAL_DIR}/${ROM}-marquee.png"
             fi
             [ -f "${LOCAL_DIR}/${ROM}-marquee.png" ] && MEDIA="${LOCAL_DIR}/${ROM}-marquee.png"
           fi
           if [ -z "$MEDIA" ]; then
             if [ -f "${LOCAL_DIR}/${ROM}-wheel.png" ]; then
-              curl -s -f -z "${LOCAL_DIR}/${ROM}-wheel.png" "${HOST_IP}:8123/roms/${SYS}/images/${URL_ROM}-wheel.png" -o "${LOCAL_DIR}/${ROM}-wheel.png"
+              curl -s -f -z "${LOCAL_DIR}/${ROM}-wheel.png" "http://${HOST_IP}:8123/roms/${URL_SYS}/images/${URL_ROM}-wheel.png" -o "${LOCAL_DIR}/${ROM}-wheel.png"
             else
-              curl -s -f "${HOST_IP}:8123/roms/${SYS}/images/${URL_ROM}-wheel.png" -o "${LOCAL_DIR}/${ROM}-wheel.png" || rm -f "${LOCAL_DIR}/${ROM}-wheel.png"
+              curl -s -f "http://${HOST_IP}:8123/roms/${URL_SYS}/images/${URL_ROM}-wheel.png" -o "${LOCAL_DIR}/${ROM}-wheel.png" || rm -f "${LOCAL_DIR}/${ROM}-wheel.png"
             fi
             [ -f "${LOCAL_DIR}/${ROM}-wheel.png" ] && MEDIA="${LOCAL_DIR}/${ROM}-wheel.png"
           fi

@@ -119,9 +119,11 @@ class MarqueeHandler(BaseHTTPRequestHandler):
                 sys_n, rom_n = sanitize_name(raw_sys), sanitize_name(rom_base)
                 mode = "playing" if "start" in first_param(qp, "event").lower() else "browse"
                 if sys_n == "black" and rom_n == "dummy":
-                    open("/dev/shm/pixelcade_state.txt", "w").write("system|default|default\n")
+                    with open("/dev/shm/pixelcade_state.txt", "w") as f:
+                        f.write("system|default|default\n")
                 elif sys_n and rom_n:
-                    open("/dev/shm/pixelcade_state.txt", "w").write(f"{mode}|{sys_n}|{rom_n}\n")
+                    with open("/dev/shm/pixelcade_state.txt", "w") as f:
+                        f.write(f"{mode}|{sys_n}|{rom_n}\n")
                 open("/dev/shm/marquee_force_refresh", "w").close()
             self.send_response(200)
             self.send_header("Content-type", "application/json")
@@ -145,7 +147,10 @@ class MarqueeHandler(BaseHTTPRequestHandler):
             custom_files = [f for f in sorted(os.listdir(fx_dir)) if os.path.isfile(os.path.join(fx_dir, f))]
             cycle_ids = [val for val, _ in BUILTIN_EFFECTS] + custom_files
 
-            now_raw = open("/dev/shm/marquee_now.txt").read().strip() if os.path.exists("/dev/shm/marquee_now.txt") else ""
+            now_raw = ""
+            if os.path.exists("/dev/shm/marquee_now.txt"):
+                with open("/dev/shm/marquee_now.txt") as f:
+                    now_raw = f.read().strip()
             target_key = ""
             if " / " in now_raw:
                 parts_now = now_raw.split(" (", 1)[0].split(" / ", 1)
@@ -192,17 +197,22 @@ class MarqueeHandler(BaseHTTPRequestHandler):
 
         if path_clean == "/preview.png":
             if os.path.exists(ACTIVE_IMG):
+                with open(ACTIVE_IMG, "rb") as f:
+                    img_bytes = f.read()
                 self.send_response(200)
                 self.send_header("Content-type", "image/png")
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                self.wfile.write(open(ACTIVE_IMG, "rb").read())
+                self.wfile.write(img_bytes)
             else:
                 self.send_response(404)
                 self.end_headers()
             return
 
-        now_raw = open("/dev/shm/marquee_now.txt").read().strip() if os.path.exists("/dev/shm/marquee_now.txt") else "Idle"
+        now_raw = "Idle"
+        if os.path.exists("/dev/shm/marquee_now.txt"):
+            with open("/dev/shm/marquee_now.txt") as f:
+                now_raw = f.read().strip() or "Idle"
         now = html.escape(now_raw)
         active_sys, active_rom = "", ""
         if " / " in now_raw:
@@ -285,8 +295,8 @@ class MarqueeHandler(BaseHTTPRequestHandler):
             f"<label>Enable High Scores (true / false)</label><input name='ENABLE_HIGHSCORES' value='{html.escape(cfg.get('ENABLE_HIGHSCORES','true'))}'>"
             f"<label>RetroAchievements Username (Host)</label><input name='RA_USER' value='{html.escape(hcfg.get('RA_USER',''))}'>"
             f"<label>RetroAchievements Web API Key (Host)</label><input name='RA_API_KEY' value='{html.escape(hcfg.get('RA_API_KEY',''))}'>"
-            f"<label>Physical LCD Width (e.g. 1920)</label><input name='PHYS_W' value='{html.escape(cfg.get('PHYS_W',''))}'>"
-            f"<label>Physical LCD Height (e.g. 440)</label><input name='PHYS_H' value='{html.escape(cfg.get('PHYS_H',''))}'>"
+            f"<label>Physical LCD Width override (blank for auto)</label><input name='PHYS_W' value='{html.escape(cfg.get('PHYS_W',''))}'>"
+            f"<label>Physical LCD Height override (blank for auto)</label><input name='PHYS_H' value='{html.escape(cfg.get('PHYS_H',''))}'>"
             f"<label>Host IP</label><input name='HOST_IP' value='{html.escape(cfg.get('HOST_IP',''))}'>"
             f"<label>Pixelcade HW IP</label><input name='PIXELCADE_HW_IP' value='{html.escape(cfg.get('PIXELCADE_HW_IP',''))}'>"
             f"<label>Banner Text</label><input name='OVERLAY_TEXT' value='{html.escape(cfg.get('OVERLAY_TEXT',''))}'>"
@@ -369,12 +379,25 @@ class MarqueeHandler(BaseHTTPRequestHandler):
             self.end_headers()
         elif self.path == "/action":
             cmd = first_param(parse_qs(body.decode("utf-8", errors="ignore")), "cmd")
-            if cmd == "splash": open("/dev/shm/marquee_test_splash", "w").close()
-            elif cmd == "attract": open("/dev/shm/marquee_test_attract", "w").close()
-            elif cmd == "reboot": subprocess.Popen(["/sbin/reboot"])
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b'{"status":"ok"}')
+            if cmd == "splash":
+                open("/dev/shm/marquee_test_splash", "w").close()
+                self.send_response(303)
+                self.send_header("Location", "/?msg=ok")
+                self.end_headers()
+            elif cmd == "attract":
+                open("/dev/shm/marquee_test_attract", "w").close()
+                self.send_response(303)
+                self.send_header("Location", "/?msg=ok")
+                self.end_headers()
+            elif cmd == "reboot":
+                subprocess.Popen(["/sbin/reboot"])
+                self.send_response(303)
+                self.send_header("Location", "/?msg=ok")
+                self.end_headers()
+            else:
+                self.send_response(303)
+                self.send_header("Location", "/")
+                self.end_headers()
         elif self.path == "/upload":
             msg = BytesParser(policy=email_policy).parsebytes(f"Content-Type: {self.headers.get('Content-Type','')}\r\n\r\n".encode() + body)
             fields, file_data, file_ext, orig_name = {}, None, "", ""
@@ -401,7 +424,8 @@ class MarqueeHandler(BaseHTTPRequestHandler):
                 }
                 dest_dir, dest_name = routes.get(cat) or (os.path.join(MEDIA_DIR, "custom", "startup"), f"default{file_ext}")
                 os.makedirs(dest_dir, exist_ok=True)
-                open(os.path.join(dest_dir, dest_name), "wb").write(file_data)
+                with open(os.path.join(dest_dir, dest_name), "wb") as f:
+                    f.write(file_data)
                 open("/dev/shm/marquee_force_refresh", "w").close()
             self.send_response(303)
             self.send_header("Location", "/?msg=ok")

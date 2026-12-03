@@ -94,7 +94,7 @@ def save_json(path, data):
         pass
 
 def get_mame_hiscore(sys_name, rom_name, roms_dir):
-    if sys_name.lower() not in ("mame", "fbneo", "neogeo", "arcade"):
+    if not roms_dir or sys_name.lower() not in ("mame", "fbneo", "neogeo", "arcade"):
         return ""
     saves_root = os.path.join(os.path.dirname(roms_dir.rstrip("/")), "saves")
     hi_candidates = [
@@ -109,7 +109,7 @@ def get_mame_hiscore(sys_name, rom_name, roms_dir):
         if os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
             try:
                 out = subprocess.check_output([bin_path, "-r", hi_file], timeout=2, stderr=subprocess.DEVNULL).decode("utf-8", errors="ignore")
-                lines = [l.strip() for l in out.splitlines() if l.strip() and not l.startswith("RANK")]
+                lines = [line.strip() for line in out.splitlines() if line.strip() and not line.startswith("RANK")]
                 if lines:
                     parts = re.split(r"\s+|\|", lines[0])
                     if len(parts) >= 2:
@@ -128,13 +128,19 @@ def get_ra_score(sys_name, rom_name, cfg):
     now = time.time()
     if cache_key in cache and (now - cache[cache_key].get("ts", 0)) < 3600:
         return cache[cache_key].get("score", "")
-    ra_log_dirs = ["/userdata/system/configs/retroarch/logs", "/opt/retropie/configs/all/retroarch/logs"]
+    ra_log_dirs = [
+        "/userdata/system/configs/retroarch/logs",
+        "/opt/retropie/configs/all/retroarch/logs",
+        "/recalbox/share/system/configs/retroarch/logs",
+        "/storage/.config/retroarch/logs",
+    ]
     game_id = ""
     for d in ra_log_dirs:
         log_f = os.path.join(d, "retroarch.log")
         if os.path.isfile(log_f):
             try:
-                txt = open(log_f, "r", errors="ignore").read()
+                with open(log_f, "r", errors="ignore") as f:
+                    txt = f.read()
                 m = re.findall(r"\[Cheevos\].*?Game ID:\s*(\d+)", txt)
                 if m:
                     game_id = m[-1]
@@ -206,7 +212,12 @@ class ConsolidatedHostHandler(BaseHTTPRequestHandler):
             if rel in ("current_game.txt", "theme_path.txt", "marquees.tar.gz"):
                 target_file = safe_join(cfg.get("BASE_DIR"), rel)
         elif clean_path.startswith("/roms/"):
-            target_file = safe_join(cfg.get("ROMS_DIR"), clean_path[len("/roms/"):])
+            rel = clean_path[len("/roms/"):]
+            target_file = safe_join(cfg.get("ROMS_DIR"), rel)
+            if not (target_file and os.path.isfile(target_file)):
+                fallback_media = safe_join(os.path.join(cfg.get("BASE_DIR") or BASE_DIR, "marquees"), rel)
+                if fallback_media and os.path.isfile(fallback_media):
+                    target_file = fallback_media
         elif clean_path.startswith("/themes/"):
             target_file = safe_join(cfg.get("THEMES_DIR"), clean_path[len("/themes/"):])
 
@@ -245,7 +256,8 @@ def pixelcade_forward_loop():
         try:
             target_ip = read_host_conf().get("PIXELCADE_HW_IP", "").strip()
             if target_ip and os.path.exists(state_file):
-                raw = open(state_file).read().strip()
+                with open(state_file) as f:
+                    raw = f.read().strip()
                 if raw and raw != last_line:
                     last_line = raw
                     parts = raw.split("|")
