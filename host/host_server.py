@@ -1,4 +1,4 @@
-import json, os, re, socket, subprocess, threading, time, urllib.parse, urllib.request
+import json, os, re, socket, subprocess, tempfile, threading, time, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -13,18 +13,40 @@ ROM_EXTS = {
     ".cso", ".nds", ".3ds", ".gcm", ".rvz", ".wbfs", ".xci", ".nsp", ".dsk", ".tap"
 }
 
+def atomic_write_text(path, text, mode=None):
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except Exception:
+            pass
+        raise
+
 def read_host_conf():
     cfg = {
         "BASE_DIR": BASE_DIR, "ROMS_DIR": "", "THEMES_DIR": "",
         "BIND_ADDR": "0.0.0.0", "PIXELCADE_HW_IP": "",
-        "RA_USER": "", "RA_API_KEY": ""
+        "RA_USER": "", "RA_API_KEY": "", "RA_LOG_DIRS": ""
     }
     if os.path.exists(CONF_PATH):
-        with open(CONF_PATH) as f:
+        with open(CONF_PATH, encoding="utf-8") as f:
             for line in f:
                 if "=" in line and not line.strip().startswith("#"):
                     k, v = line.strip().split("=", 1)
                     cfg[k] = v.strip('"')
+    if not cfg.get("BASE_DIR"):
+        cfg["BASE_DIR"] = BASE_DIR
     return cfg
 
 def build_rom_catalog(roms_dir):
@@ -88,8 +110,7 @@ def load_json(path):
 
 def save_json(path, data):
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        atomic_write_text(path, json.dumps(data, indent=2))
     except Exception:
         pass
 
@@ -134,6 +155,8 @@ def get_ra_score(sys_name, rom_name, cfg):
         "/recalbox/share/system/configs/retroarch/logs",
         "/storage/.config/retroarch/logs",
     ]
+    custom_dirs = [d.strip() for d in cfg.get("RA_LOG_DIRS", "").split(":") if d.strip()]
+    ra_log_dirs = custom_dirs + ra_log_dirs
     game_id = ""
     for d in ra_log_dirs:
         log_f = os.path.join(d, "retroarch.log")
@@ -141,7 +164,7 @@ def get_ra_score(sys_name, rom_name, cfg):
             try:
                 with open(log_f, "r", errors="ignore") as f:
                     txt = f.read()
-                m = re.findall(r"\[Cheevos\].*?Game ID:\s*(\d+)", txt)
+                m = re.findall(r"[Cheevos].*?Game ID:\s*(\d+)", txt)
                 if m:
                     game_id = m[-1]
                     break
@@ -171,107 +194,4 @@ def resolve_highscore(sys_name, rom_name, cfg):
     mame_sc = get_mame_hiscore(sys_name, rom_name, cfg.get("ROMS_DIR", ""))
     if mame_sc:
         return mame_sc
-    ra_sc = get_ra_score(sys_name, rom_name, cfg)
-    if ra_sc:
-        return ra_sc
-    return ""
-
-class ConsolidatedHostHandler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        pass
-
-    def do_GET(self):
-        cfg = read_host_conf()
-        clean_path = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
-        target_file = None
-
-        if clean_path == "/catalog":
-            payload = json.dumps(build_rom_catalog(cfg.get("ROMS_DIR", ""))).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-            return
-
-        if clean_path.startswith("/highscore/"):
-            parts = clean_path.strip("/").split("/")
-            if len(parts) >= 3:
-                _, sys_n, rom_n = parts[:3]
-                score_txt = resolve_highscore(sys_n, rom_n, cfg)
-                body = score_txt.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-        if clean_path.startswith("/state/"):
-            rel = clean_path[len("/state/"):]
-            if rel in ("current_game.txt", "theme_path.txt", "marquees.tar.gz"):
-                target_file = safe_join(cfg.get("BASE_DIR"), rel)
-        elif clean_path.startswith("/roms/"):
-            rel = clean_path[len("/roms/"):]
-            target_file = safe_join(cfg.get("ROMS_DIR"), rel)
-            if not (target_file and os.path.isfile(target_file)):
-                fallback_media = safe_join(os.path.join(cfg.get("BASE_DIR") or BASE_DIR, "marquees"), rel)
-                if fallback_media and os.path.isfile(fallback_media):
-                    target_file = fallback_media
-        elif clean_path.startswith("/themes/"):
-            target_file = safe_join(cfg.get("THEMES_DIR"), clean_path[len("/themes/"):])
-
-        if not target_file or not os.path.isfile(target_file):
-            self.send_response(404)
-            self.end_headers()
-            return
-
-        stat = os.stat(target_file)
-        self.send_response(200)
-        self.send_header("Content-Length", str(stat.st_size))
-        self.send_header("Last-Modified", self.date_time_string(stat.st_mtime))
-        self.end_headers()
-        with open(target_file, "rb") as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-
-def udp_beacon_loop():
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    while True:
-        try:
-            if read_host_conf().get("BIND_ADDR") != "127.0.0.1":
-                sock.sendto(b"ARCADE_MARQUEE_HOST_V1", ("255.255.255.255", 8126))
-        except Exception:
-            pass
-        time.sleep(3)
-
-def pixelcade_forward_loop():
-    state_file = os.path.join(BASE_DIR, "current_game.txt")
-    last_line = ""
-    while True:
-        try:
-            target_ip = read_host_conf().get("PIXELCADE_HW_IP", "").strip()
-            if target_ip and os.path.exists(state_file):
-                with open(state_file) as f:
-                    raw = f.read().strip()
-                if raw and raw != last_line:
-                    last_line = raw
-                    parts = raw.split("|")
-                    if len(parts) >= 3:
-                        mode, sys_name, rom_name = parts[:3]
-                        evt = "GameStart" if mode == "playing" else "SystemSelect" if mode == "system" else "GameSelect"
-                        url = f"http://{target_ip}:8080/arcade/stream/{urllib.parse.quote(sys_name)}/{urllib.parse.quote(rom_name)}?event={evt}"
-                        urllib.request.urlopen(url, timeout=1.5).read()
-        except Exception:
-            pass
-        time.sleep(0.25)
-
-if __name__ == "__main__":
-    cfg = read_host_conf()
-    threading.Thread(target=udp_beacon_loop, daemon=True).start()
-    threading.Thread(target=pixelcade_forward_loop, daemon=True).start()
-    ThreadingHTTPServer((cfg.get("BIND_ADDR", "0.0.0.0"), 8123), ConsolidatedHostHandler).serve_forever()
+    ra_sc = get_ra

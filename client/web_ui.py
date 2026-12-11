@@ -1,4 +1,4 @@
-import os, re, html, json, time, base64, hashlib, hmac, subprocess, urllib.parse, urllib.request
+import os, re, html, json, time, base64, hashlib, hmac, shutil, subprocess, tempfile, urllib.parse, urllib.request
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -28,10 +28,33 @@ BUILTIN_EFFECTS = [
     ("vignette", "Lightbox: Corner Vignette (Static)"),
 ]
 
+def atomic_write_bytes(path, data, mode=None):
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except Exception:
+            pass
+        raise
+
+def atomic_write_text(path, text, mode=None):
+    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+
 def read_kv(path):
     cfg = {}
     if os.path.exists(path):
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             for line in f:
                 if "=" in line and not line.strip().startswith("#"):
                     k, v = line.strip().split("=", 1)
@@ -39,11 +62,11 @@ def read_kv(path):
     return cfg
 
 def write_kv(path, cfg):
-    with open(path, "w") as f:
-        for k, v in cfg.items():
-            safe_val = str(v).replace('"', "").replace("\n", "").replace("\r", "")
-            f.write(f'{k}="{safe_val}"\n')
-    os.chmod(path, 0o600)
+    lines = []
+    for k, v in cfg.items():
+        safe_val = str(v).replace('"', "").replace("\n", "").replace("\r", "")
+        lines.append(f'{k}="{safe_val}"\n')
+    atomic_write_text(path, "".join(lines), mode=0o600)
 
 def load_json_file(path):
     if os.path.exists(path):
@@ -55,8 +78,7 @@ def load_json_file(path):
     return {}
 
 def save_json_file(path, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    atomic_write_text(path, json.dumps(data, indent=2))
 
 def fetch_catalog(cfg):
     host_ip = cfg.get("HOST_IP", "127.0.0.1")
@@ -90,6 +112,13 @@ def verify_auth(headers, cfg):
     except Exception:
         return False
 
+def find_reboot_cmd():
+    for cand in ("reboot", "/sbin/reboot", "/usr/sbin/reboot", "/bin/reboot"):
+        found = shutil.which(cand) if os.path.sep not in cand else (cand if os.path.isfile(cand) and os.access(cand, os.X_OK) else None)
+        if found:
+            return found
+    return None
+
 class MarqueeHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -119,12 +148,10 @@ class MarqueeHandler(BaseHTTPRequestHandler):
                 sys_n, rom_n = sanitize_name(raw_sys), sanitize_name(rom_base)
                 mode = "playing" if "start" in first_param(qp, "event").lower() else "browse"
                 if sys_n == "black" and rom_n == "dummy":
-                    with open("/dev/shm/pixelcade_state.txt", "w") as f:
-                        f.write("system|default|default\n")
+                    atomic_write_text("/dev/shm/pixelcade_state.txt", "system|default|default\n")
                 elif sys_n and rom_n:
-                    with open("/dev/shm/pixelcade_state.txt", "w") as f:
-                        f.write(f"{mode}|{sys_n}|{rom_n}\n")
-                open("/dev/shm/marquee_force_refresh", "w").close()
+                    atomic_write_text("/dev/shm/pixelcade_state.txt", f"{mode}|{sys_n}|{rom_n}\n")
+                atomic_write_text("/dev/shm/marquee_force_refresh", "")
             self.send_response(200)
             self.send_header("Content-type", "application/json")
             self.end_headers()
@@ -134,7 +161,7 @@ class MarqueeHandler(BaseHTTPRequestHandler):
         if path_clean == "/text":
             cfg["OVERLAY_TEXT"] = first_param(qp, "t")[:120]
             write_kv(CONF_PATH, cfg)
-            open("/dev/shm/marquee_force_refresh", "w").close()
+            atomic_write_text("/dev/shm/marquee_force_refresh", "")
             self.send_response(200)
             self.send_header("Content-type", "application/json")
             self.end_headers()
@@ -149,7 +176,7 @@ class MarqueeHandler(BaseHTTPRequestHandler):
 
             now_raw = ""
             if os.path.exists("/dev/shm/marquee_now.txt"):
-                with open("/dev/shm/marquee_now.txt") as f:
+                with open("/dev/shm/marquee_now.txt", encoding="utf-8") as f:
                     now_raw = f.read().strip()
             target_key = ""
             if " / " in now_raw:
@@ -173,7 +200,7 @@ class MarqueeHandler(BaseHTTPRequestHandler):
                 cfg["OVERLAY_EFFECT"] = next_fx
                 write_kv(CONF_PATH, cfg)
 
-            open("/dev/shm/marquee_force_refresh", "w").close()
+            atomic_write_text("/dev/shm/marquee_force_refresh", "")
             self.send_response(200)
             self.send_header("Content-type", "application/json")
             self.end_headers()
@@ -186,9 +213,8 @@ class MarqueeHandler(BaseHTTPRequestHandler):
                 dur = max(0.5, min(30.0, float(first_param(qp, "sec", "3"))))
             except ValueError:
                 dur = 3.0
-            with open("/dev/shm/marquee_burst_fx.txt", "w") as f:
-                f.write(f"{fx_name}|{time.time() + dur}\n")
-            open("/dev/shm/marquee_force_refresh", "w").close()
+            atomic_write_text("/dev/shm/marquee_burst_fx.txt", f"{fx_name}|{time.time() + dur}\n")
+            atomic_write_text("/dev/shm/marquee_force_refresh", "")
             self.send_response(200)
             self.send_header("Content-type", "application/json")
             self.end_headers()
@@ -211,7 +237,7 @@ class MarqueeHandler(BaseHTTPRequestHandler):
 
         now_raw = "Idle"
         if os.path.exists("/dev/shm/marquee_now.txt"):
-            with open("/dev/shm/marquee_now.txt") as f:
+            with open("/dev/shm/marquee_now.txt", encoding="utf-8") as f:
                 now_raw = f.read().strip() or "Idle"
         now = html.escape(now_raw)
         active_sys, active_rom = "", ""
@@ -342,7 +368,7 @@ class MarqueeHandler(BaseHTTPRequestHandler):
                     target_key = f"{sys_n}/{rom_n}" if rom_n else sys_n
                     effects_map[target_key] = fx_val
             save_json_file(EFFECTS_PATH, effects_map)
-            open("/dev/shm/marquee_force_refresh", "w").close()
+            atomic_write_text("/dev/shm/marquee_force_refresh", "")
             self.send_response(303)
             self.send_header("Location", "/?msg=ok")
             self.end_headers()
@@ -359,7 +385,7 @@ class MarqueeHandler(BaseHTTPRequestHandler):
                 else:
                     scores.pop(key, None)
                 save_json_file(SCORES_PATH, scores)
-                open("/dev/shm/marquee_force_refresh", "w").close()
+                atomic_write_text("/dev/shm/marquee_force_refresh", "")
             self.send_response(303)
             self.send_header("Location", "/?msg=ok")
             self.end_headers()
@@ -373,24 +399,26 @@ class MarqueeHandler(BaseHTTPRequestHandler):
                 hcfg["RA_USER"] = first_param(params, "RA_USER")
                 hcfg["RA_API_KEY"] = first_param(params, "RA_API_KEY")
                 write_kv(HOST_CONF_PATH, hcfg)
-            open("/dev/shm/marquee_force_refresh", "w").close()
+            atomic_write_text("/dev/shm/marquee_force_refresh", "")
             self.send_response(303)
             self.send_header("Location", "/?msg=ok")
             self.end_headers()
         elif self.path == "/action":
             cmd = first_param(parse_qs(body.decode("utf-8", errors="ignore")), "cmd")
             if cmd == "splash":
-                open("/dev/shm/marquee_test_splash", "w").close()
+                atomic_write_text("/dev/shm/marquee_test_splash", "")
                 self.send_response(303)
                 self.send_header("Location", "/?msg=ok")
                 self.end_headers()
             elif cmd == "attract":
-                open("/dev/shm/marquee_test_attract", "w").close()
+                atomic_write_text("/dev/shm/marquee_test_attract", "")
                 self.send_response(303)
                 self.send_header("Location", "/?msg=ok")
                 self.end_headers()
             elif cmd == "reboot":
-                subprocess.Popen(["/sbin/reboot"])
+                rb = find_reboot_cmd()
+                if rb:
+                    subprocess.Popen([rb])
                 self.send_response(303)
                 self.send_header("Location", "/?msg=ok")
                 self.end_headers()
@@ -424,14 +452,18 @@ class MarqueeHandler(BaseHTTPRequestHandler):
                 }
                 dest_dir, dest_name = routes.get(cat) or (os.path.join(MEDIA_DIR, "custom", "startup"), f"default{file_ext}")
                 os.makedirs(dest_dir, exist_ok=True)
-                with open(os.path.join(dest_dir, dest_name), "wb") as f:
-                    f.write(file_data)
-                open("/dev/shm/marquee_force_refresh", "w").close()
+                atomic_write_bytes(os.path.join(dest_dir, dest_name), file_data)
+                atomic_write_text("/dev/shm/marquee_force_refresh", "")
             self.send_response(303)
             self.send_header("Location", "/?msg=ok")
             self.end_headers()
 
 if __name__ == "__main__":
     cfg = read_kv(CONF_PATH)
+    pid_path = os.path.join(cfg.get("BASE_DIR") or BASE_DIR, "web_ui.pid")
+    try:
+        atomic_write_text(pid_path, f"{os.getpid()}\n")
+    except Exception:
+        pass
     bind_ip = "127.0.0.1" if (cfg.get("CLIENT_MODE") == "local" and not os.path.exists(HOST_CONF_PATH)) else "0.0.0.0"
     ThreadingHTTPServer((bind_ip, 8080), MarqueeHandler).serve_forever()
